@@ -112,6 +112,14 @@ function RootDocument({ children }: { children: React.ReactNode }) {
             Deferred
           </Link>{' '}
           <Link
+            to="/deferred-error"
+            activeProps={{
+              className: 'font-bold',
+            }}
+          >
+            Deferred Error
+          </Link>{' '}
+          <Link
             // @ts-expect-error
             to="/this-route-does-not-exist"
             activeProps={{

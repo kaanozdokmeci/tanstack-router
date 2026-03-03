@@ -84,3 +84,5 @@ vite.config.ts.timestamp_*
 **/llms
 
 **/.tanstack
+bugs/
+repo-research/

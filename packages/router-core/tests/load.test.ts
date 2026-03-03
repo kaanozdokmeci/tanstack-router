@@ -846,6 +846,277 @@ describe('routeId in context options', () => {
   })
 })
 
+describe('deferred promise rejection on server does not cause unhandled rejection', () => {
+  const TSR_DEFERRED_PROMISE = Symbol.for('TSR_DEFERRED_PROMISE')
+
+  function withUnhandledRejectionGuard(
+    fn: (unhandledRejections: Array<unknown>) => Promise<void>,
+  ) {
+    return async () => {
+      const unhandledRejections: Array<unknown> = []
+      const handler = (reason: unknown) => {
+        unhandledRejections.push(reason)
+      }
+      process.on('unhandledRejection', handler)
+      try {
+        await fn(unhandledRejections)
+      } finally {
+        process.off('unhandledRejection', handler)
+      }
+    }
+  }
+
+  test(
+    'deferred promise that rejects is caught by auto-defer on server',
+    withUnhandledRejectionGuard(async (unhandledRejections) => {
+      const rootRoute = new BaseRootRoute({})
+
+      const indexRoute = new BaseRoute({
+        getParentRoute: () => rootRoute,
+        path: '/',
+        loader: async () => {
+          return {
+            deferredData: new Promise<string>((_resolve, reject) =>
+              setTimeout(
+                () => reject(new Error('Deferred rejection!')),
+                50,
+              ),
+            ),
+            syncData: 'loaded',
+          }
+        },
+      })
+
+      const routeTree = rootRoute.addChildren([indexRoute])
+
+      const router = new RouterCore({
+        routeTree,
+        history: createMemoryHistory(),
+        isServer: true,
+      })
+
+      await router.load()
+
+      const match = router.state.matches.find(
+        (m) => m.routeId === indexRoute.id,
+      )!
+      expect(match.status).toBe('success')
+      expect(match.loaderData).toEqual(
+        expect.objectContaining({ syncData: 'loaded' }),
+      )
+
+      // Wait for the deferred promise to reject
+      await sleep(100)
+
+      expect(unhandledRejections).toHaveLength(0)
+    }),
+  )
+
+  test(
+    'immediately rejecting deferred promise is caught by auto-defer on server',
+    withUnhandledRejectionGuard(async (unhandledRejections) => {
+      const rootRoute = new BaseRootRoute({})
+
+      const indexRoute = new BaseRoute({
+        getParentRoute: () => rootRoute,
+        path: '/',
+        loader: async () => {
+          return {
+            immediateReject: Promise.reject(
+              new Error('Immediate rejection!'),
+            ),
+          }
+        },
+      })
+
+      const routeTree = rootRoute.addChildren([indexRoute])
+
+      const router = new RouterCore({
+        routeTree,
+        history: createMemoryHistory(),
+        isServer: true,
+      })
+
+      await router.load()
+
+      // Allow microtask queue to drain
+      await sleep(50)
+
+      expect(unhandledRejections).toHaveLength(0)
+    }),
+  )
+
+  test(
+    'nested deferred promises that reject are caught by auto-defer on server',
+    withUnhandledRejectionGuard(async (unhandledRejections) => {
+      const rootRoute = new BaseRootRoute({})
+
+      const indexRoute = new BaseRoute({
+        getParentRoute: () => rootRoute,
+        path: '/',
+        loader: async () => {
+          return {
+            nested: {
+              innerFailing: new Promise<string>((_resolve, reject) =>
+                setTimeout(
+                  () => reject(new Error('Nested rejection!')),
+                  50,
+                ),
+              ),
+            },
+            arrayWithPromise: [
+              new Promise<string>((_resolve, reject) =>
+                setTimeout(
+                  () => reject(new Error('Array rejection!')),
+                  50,
+                ),
+              ),
+            ],
+          }
+        },
+      })
+
+      const routeTree = rootRoute.addChildren([indexRoute])
+
+      const router = new RouterCore({
+        routeTree,
+        history: createMemoryHistory(),
+        isServer: true,
+      })
+
+      await router.load()
+
+      // Wait for all deferred promises to reject
+      await sleep(100)
+
+      expect(unhandledRejections).toHaveLength(0)
+    }),
+  )
+
+  test(
+    'frozen loaderData with deferred promises does not throw',
+    withUnhandledRejectionGuard(async (unhandledRejections) => {
+      const rootRoute = new BaseRootRoute({})
+
+      const indexRoute = new BaseRoute({
+        getParentRoute: () => rootRoute,
+        path: '/',
+        loader: async () => {
+          return Object.freeze({
+            deferredData: new Promise<string>((_resolve, reject) =>
+              setTimeout(
+                () => reject(new Error('Frozen rejection!')),
+                50,
+              ),
+            ),
+          })
+        },
+      })
+
+      const routeTree = rootRoute.addChildren([indexRoute])
+
+      const router = new RouterCore({
+        routeTree,
+        history: createMemoryHistory(),
+        isServer: true,
+      })
+
+      await router.load()
+
+      const match = router.state.matches.find(
+        (m) => m.routeId === indexRoute.id,
+      )!
+      expect(match.status).toBe('success')
+
+      await sleep(100)
+
+      expect(unhandledRejections).toHaveLength(0)
+    }),
+  )
+
+  test(
+    'cyclic loaderData does not cause infinite recursion',
+    withUnhandledRejectionGuard(async (unhandledRejections) => {
+      const rootRoute = new BaseRootRoute({})
+
+      const indexRoute = new BaseRoute({
+        getParentRoute: () => rootRoute,
+        path: '/',
+        loader: async () => {
+          const data: Record<string, unknown> = {
+            deferredData: new Promise<string>((_resolve, reject) =>
+              setTimeout(
+                () => reject(new Error('Cyclic rejection!')),
+                50,
+              ),
+            ),
+          }
+          // Create a circular reference
+          data.self = data
+          return data
+        },
+      })
+
+      const routeTree = rootRoute.addChildren([indexRoute])
+
+      const router = new RouterCore({
+        routeTree,
+        history: createMemoryHistory(),
+        isServer: true,
+      })
+
+      // Should NOT throw stack overflow
+      await router.load()
+
+      const match = router.state.matches.find(
+        (m) => m.routeId === indexRoute.id,
+      )!
+      expect(match.status).toBe('success')
+
+      await sleep(100)
+
+      expect(unhandledRejections).toHaveLength(0)
+    }),
+  )
+
+  test('deferred promises are NOT auto-deferred on client', async () => {
+    const rootRoute = new BaseRootRoute({})
+
+    const deferredPromise = new Promise<string>((resolve) =>
+      setTimeout(() => resolve('resolved'), 50),
+    )
+
+    const indexRoute = new BaseRoute({
+      getParentRoute: () => rootRoute,
+      path: '/',
+      loader: async () => {
+        return {
+          deferredData: deferredPromise,
+        }
+      },
+    })
+
+    const routeTree = rootRoute.addChildren([indexRoute])
+
+    // isServer defaults to false — client mode
+    const router = new RouterCore({
+      routeTree,
+      history: createMemoryHistory(),
+    })
+
+    await router.load()
+
+    const match = router.state.matches.find(
+      (m) => m.routeId === indexRoute.id,
+    )!
+    // On the client, defer() should NOT have been called — verify by
+    // checking the deferred state symbol is absent
+    expect((match.loaderData.deferredData as any)[TSR_DEFERRED_PROMISE]).toBe(
+      undefined,
+    )
+  })
+})
+
 function sleep(ms: number) {
   return new Promise<void>((resolve) => setTimeout(resolve, ms))
 }

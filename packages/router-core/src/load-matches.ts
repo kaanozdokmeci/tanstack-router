@@ -5,6 +5,7 @@ import { createControlledPromise, isPromise } from './utils'
 import { isNotFound } from './not-found'
 import { rootRouteId } from './root'
 import { isRedirect } from './redirect'
+import { defer } from './defer'
 import type { NotFoundError } from './not-found'
 import type { ParsedLocation } from './location'
 import type {
@@ -637,6 +638,55 @@ const getLoaderContext = (
   }
 }
 
+/**
+ * Recursively walks `loaderData` and calls `defer()` on every `Promise`
+ * value found at the top level or nested in plain objects/arrays.
+ *
+ * `defer()` attaches a `.catch()` handler that prevents unhandled
+ * promise rejections from crashing the server process. It also tags
+ * the promise with deferred state so seroval can serialize the
+ * eventual error for streaming to the client.
+ *
+ * `defer()` mutates the promise in-place (adds a symbol property and
+ * attaches `.then()/.catch()`) and returns the same reference, so we
+ * do not need to reassign properties — just calling `defer(value)` is
+ * sufficient. This avoids issues with frozen or readonly objects.
+ */
+const deferLoaderDataPromises = (
+  data: unknown,
+  seen?: WeakSet<object>,
+): void => {
+  if (data == null || typeof data !== 'object') return
+  if (isPromise(data)) {
+    defer(data)
+    return
+  }
+  seen ??= new WeakSet()
+  if (seen.has(data as object)) return
+  seen.add(data as object)
+
+  if (Array.isArray(data)) {
+    for (let i = 0; i < data.length; i++) {
+      const item = data[i]
+      if (isPromise(item)) {
+        defer(item)
+      } else if (item != null && typeof item === 'object') {
+        deferLoaderDataPromises(item, seen)
+      }
+    }
+    return
+  }
+  const keys = Object.keys(data as Record<string, unknown>)
+  for (const key of keys) {
+    const value = (data as Record<string, unknown>)[key]
+    if (isPromise(value)) {
+      defer(value)
+    } else if (value != null && typeof value === 'object') {
+      deferLoaderDataPromises(value, seen)
+    }
+  }
+}
+
 const runLoader = async (
   inner: InnerLoadContext,
   matchId: string,
@@ -693,6 +743,13 @@ const runLoader = async (
           loaderData,
         )
         if (loaderData !== undefined) {
+          // On the server, auto-defer any promises in loaderData to prevent
+          // unhandled promise rejections from crashing the process.
+          // The defer() function attaches a .catch() handler that captures
+          // errors for serialization and streaming to the client.
+          if (isServer ?? inner.router.isServer) {
+            deferLoaderDataPromises(loaderData)
+          }
           inner.updateMatch(matchId, (prev) => ({
             ...prev,
             loaderData,
